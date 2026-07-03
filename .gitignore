@@ -216,3 +216,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Avoid large data files associated with the ATLAS survey light curve data release
+.json.tgz
+.mrg.zst
