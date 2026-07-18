@@ -69,3 +69,42 @@ To open the notebook server:
 jupyter notebook
 ```
 Then navigate to `notebooks/explore.ipynb` in the browser.
+
+## Iteration 2: Variable Star Light Curve Visualizer
+
+Iteration 2 crossmatches candidate variable stars from the ATLAS-VAR catalog (Heinze et al. 2018) with the ATLAS-LC DR2 dataset, generating a manifest of matched objects and presenting side-by-side phased folded light curves.
+
+### Added Component Files
+
+- **`make_atlas_manifest.py`**: A python script that queries the VizieR candidate variable stars table, matches them with the local manifest coordinates using coordinate thresholding, downloads/caches required sub-chunk files and comparison files, and generates `data/manifest.csv` and `data/atlas_var_light_curves.csv`.
+- **`create_viz_notebook.py`**: Programmatically generates the visualizer notebook.
+- **`notebooks/atlas_light_curve_viz.ipynb`**: The interactive visualizer notebook comparing DR2 and DR1 data.
+- **`walkthrough.md`**: Developer overview documentation.
+
+### Usage Instructions
+
+To run the Iteration 2 components:
+
+1.  **Generate Manifest and Cache Data**:
+    Run the following command on the server to execute the manifest builder:
+    ```bash
+    docker exec -it nvpt-gpu-1 bash -c "cd /scratch/atlas-lc && python3 make_atlas_manifest.py"
+    ```
+    This script will:
+    - Query VizieR J/AJ/156/241/table4 for variable stars in our 1-degree box.
+    - Match them against `data/000+30.gid3` using coordinate matching.
+    - Cache required `.mrg.zst` and `.json.tgz` sub-chunks.
+    - Cache comparison light curves to `data/atlas_var_light_curves.csv`.
+    - Generate `data/manifest.csv`.
+
+2.  **Generate the Visualizer Notebook**:
+    Run the generator script to create the visualizer notebook:
+    ```bash
+    docker exec -it nvpt-gpu-1 bash -c "cd /scratch/atlas-lc && python3 create_viz_notebook.py"
+    ```
+
+3.  **Access the Visualizer Notebook**:
+    Access the notebook server in your local browser using the URL:
+    `http://localhost:8888/` (from the local machine or remote host port forwarding).
+    Open and run **`notebooks/atlas_light_curve_viz.ipynb`** to visualize exemplars of the variable star classes side-by-side. Use the search cell at the bottom of the notebook to search by Gaia DR3 Source ID.
+
