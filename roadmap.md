@@ -10,6 +10,12 @@ Once the ATLAS-VAR / ATLAS-LC DR2 crossmatched manifest is produced, generate a 
 
 Finally two cells should allow the user to enter any GAIA DR3 ID for a variable star and search the manifest. If found in the manifest, the folded, 2 period light curve will be plotted with the same information as above.
 
+## Iteration 3
+Now that we have a baseline to work with, we should address the fact that our "real" light curves (ATLAS-LC DR2) have IDs that very closely match those of ATLAS-VAR, e.g. (S0005639+300768 vs J000.5639+30.0767). In this iteration we will refactor make_atlas_manifest.py to not use the Vizier cross match and instead, implement a fuzzy join between ATLAS_ID and ATOID (in the manifest.csv file). The fuzzy logic will allow the last digit of either RA or Dec (or both) to differ by 1 from the corresponding value of the other. The other major refactoring change we will make is to specifiy the 1 degree sky cell on the command line by ra and dec arguments. This will allow parallelization of producing the manifest by running multiple one degree sky cells at once. To manage this we will create a new master manifest program named "make_manifest.py" that takes a single argument for the number of parallel tasks then partitions the work across all 1 square degree sky cells with n parallel workers, each running make_atlas-manifest.py for a specific sky cell.
+
+After a full manifest of the entire 4 pi steradian sky is produced we will refactor the atlas_light_curve_viz.ipynb notebook to select 4 samples of every ATLAS-VAR class of variable star and plot them. This is now possible because the manifest.csv now contains nearly every object from the ATLAS-VAR catalog and should contain plenty of examples of each class.
+
+
 ## Software Guidelines
 1. Include a markdown cell before each code cell that explain the code below.
 2. Comment code to make the purpose clear 
