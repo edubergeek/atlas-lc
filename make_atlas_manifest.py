@@ -2,197 +2,260 @@
 """
 make_atlas_manifest.py
 
-Queries the VizieR catalog J/AJ/156/241/table4 for variable stars within the
-1-degree region (RA: 0.0 to 1.0 deg, Dec: 30.0 to 31.0 deg).
-Crossmatches these stars with data/000+30.gid3 using coordinate matching.
-Determines sub-chunks, caches/downloads the required sub-chunk files from
-the Hawaii server, and caches the 1.9 GB atlas_lc_dr1_000-009.csv file.
-Outputs the matched manifest to data/manifest.csv.
+Refactored for Iteration 3.
+Processes a single 1-degree sky cell specified by --ra and --dec arguments.
+Performs a local fuzzy join between the local manifest (ATLAS_ID) and the
+ATLAS-VAR catalog (ATOID) extracted from comparison CSV files.
+Caches downloaded files atomically.
+Outputs individual cell manifest and light curves.
 """
 
 import os
 import csv
+import json
 import math
+import argparse
 import requests
 
-VIZIER_URL = "http://vizier.u-strasbg.fr/viz-bin/asu-tsv?-source=J/AJ/156/241/table4&RAJ2000=0.0..1.0&DEJ2000=30.0..31.0&-out.max=unlimited"
-IFA_BASE_URL = "http://dtn-itc.ifa.hawaii.edu/atlas/lc/"
+DR2_BASE_URL = "http://dtn-itc.ifa.hawaii.edu/atlas/lc/"
 DR1_BASE_URL = "http://dtn-itc.ifa.hawaii.edu/atlas/dr1/"
 DATA_DIR = "data"
 
 def download_file(url, dest_path):
     if os.path.exists(dest_path):
-        print(f"Cache hit: {dest_path} already exists.")
         return True
-    print(f"Downloading {url} -> {dest_path}...")
+    tmp_path = dest_path + ".tmp"
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
     try:
         response = requests.get(url, stream=True, timeout=30)
         if response.status_code == 404:
-            print(f"Error 404: File not found at {url}")
             return False
         response.raise_for_status()
-        with open(dest_path, "wb") as f:
+        with open(tmp_path, "wb") as f:
             for chunk in response.iter_content(chunk_size=65536):
                 if chunk:
                     f.write(chunk)
-        print(f"Download complete: {dest_path}")
+        os.replace(tmp_path, dest_path)
         return True
-    except Exception as e:
-        print(f"Error downloading {url}: {e}")
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
         return False
 
-def parse_vizier_tsv(tsv_path):
-    print(f"Parsing VizieR TSV: {tsv_path}")
-    stars = []
-    with open(tsv_path, 'r', encoding='utf-8') as f:
-        lines = f.readlines()
-    
-    # Filter out comments and empty lines
-    data_lines = [l for l in lines if not l.startswith('#') and l.strip()]
-    if not data_lines:
-        print("No data lines found in VizieR TSV.")
-        return stars
-
-    # First line is header, second is units, third is dashes
-    header = data_lines[0].strip().split('\t')
-    data_rows = data_lines[3:]
-    
-    for row_str in data_rows:
-        parts = row_str.strip('\n').split('\t')
-        if len(parts) < len(header):
-            continue
-        row_dict = dict(zip(header, parts))
-        stars.append(row_dict)
-        
-    print(f"Parsed {len(stars)} candidate variable stars from VizieR.")
-    return stars
+def get_comparison_csv_filename(ra):
+    """Find which comparison CSV file covers the target RA."""
+    dr1_cache = os.path.join(DATA_DIR, "dr1_files.json")
+    if os.path.exists(dr1_cache):
+        with open(dr1_cache, 'r') as f:
+            files = json.load(f)
+    else:
+        # Fetch file list from server
+        try:
+            url = "http://dtn-itc.ifa.hawaii.edu/atlas/dr1/"
+            r = requests.get(url, timeout=30)
+            r.raise_for_status()
+            import re
+            files = re.findall(r'href=\"(atlas_lc_dr1_[^\"]+\.csv)\"', r.text)
+            with open(dr1_cache, 'w') as f:
+                json.dump(files, f)
+        except Exception:
+            files = ["atlas_lc_dr1_000-009.csv"]
+            
+    for f in files:
+        import re
+        match = re.search(r'atlas_lc_dr1_(\d+)-(\d+)\.csv', f)
+        if match:
+            start = int(match.group(1))
+            end = int(match.group(2))
+            # Handle boundary logic: e.g. 359-360 covers 359
+            if start <= ra < end:
+                return f
+    return None
 
 def parse_manifest_gid3(gid3_path):
-    print(f"Parsing ATLAS-LC DR2 manifest: {gid3_path}")
     records = []
+    if not os.path.exists(gid3_path):
+        return records
     with open(gid3_path, 'r') as f:
         for line in f:
             parts = line.strip().split()
             if not parts:
                 continue
             obj_id = parts[0]
-            flag = int(parts[1])
             gaia_ids = parts[2:] if len(parts) > 2 else []
             gaia_str = ",".join(gaia_ids) if gaia_ids else ""
-            
-            # Parse coordinates from ID
-            # e.g., S0005187+301690
-            sign_idx = obj_id.find('+')
-            if sign_idx == -1:
-                sign_idx = obj_id.find('-')
-            if sign_idx == -1:
-                continue
-            ra_str = obj_id[1:sign_idx]
-            dec_str = obj_id[sign_idx:]
-            
-            try:
-                ra_val = float(ra_str) / 10000.0
-                dec_val = float(dec_str) / 10000.0
-                records.append({
-                    'object_id': obj_id,
-                    'ra': ra_val,
-                    'dec': dec_val,
-                    'gaia_dr3_source_id': gaia_str
-                })
-            except ValueError:
-                continue
-    print(f"Parsed {len(records)} records from manifest.")
+            records.append({
+                'object_id': obj_id,
+                'gaia_dr3_source_id': gaia_str
+            })
     return records
 
+def fuzzy_match(obj_id, var_ra, var_dec):
+    """
+    Fuzzy coordinate matching by digit difference.
+    Handles carry-overs and wraps RA at 360 degrees.
+    """
+    sign_idx = obj_id.find('+')
+    if sign_idx == -1:
+        sign_idx = obj_id.find('-')
+    if sign_idx == -1:
+        return False
+    ra_str_2 = obj_id[1:sign_idx]
+    dec_str_2 = obj_id[sign_idx+1:]
+    dec_sign_2 = obj_id[sign_idx]
+    
+    try:
+        ra_val_2 = float(ra_str_2) / 10000.0
+        dec_val_2 = float(dec_sign_2 + dec_str_2) / 10000.0
+    except ValueError:
+        return False
+        
+    # Scale to 10000 units and compare as integers
+    ra_int_1 = int(round(var_ra * 10000.0)) % 3600000
+    ra_int_2 = int(round(ra_val_2 * 10000.0)) % 3600000
+    
+    dec_int_1 = int(round(var_dec * 10000.0))
+    dec_int_2 = int(round(dec_val_2 * 10000.0))
+    
+    diff_ra = abs(ra_int_1 - ra_int_2)
+    diff_ra = min(diff_ra, 3600000 - diff_ra)
+    
+    diff_dec = abs(dec_int_1 - dec_int_2)
+    
+    return (diff_ra <= 1) and (diff_dec <= 1)
+
 def get_sub_chunk_name(ra, dec):
-    # RA range: [0.0, 1.0], Dec range: [30.0, 31.0]
-    # Boxes of 0.2 degrees
+    # Determine 0.2 x 0.2 deg sub-chunk
     sub_ra = 0.2 * math.floor(ra / 0.2)
-    sub_dec = 30.0 + 0.2 * math.floor((dec - 30.0) / 0.2)
-    return f"{sub_ra:05.1f}+{sub_dec:04.1f}"
+    sub_dec = 0.2 * math.floor(dec / 0.2)
+    dec_sign = '+' if sub_dec >= 0 else '-'
+    return f"{sub_ra:05.1f}{dec_sign}{abs(sub_dec):04.1f}"
+
+def get_sub_chunk_urls(ra_cell, dec_cell, sub_chunk_name):
+    dec_sign = '+' if dec_cell >= 0 else '-'
+    dec_dir = f"dec{dec_sign}{abs(dec_cell):02d}"
+    ra_dir = f"{ra_cell:03d}"
+    mrg_url = f"{DR2_BASE_URL}{dec_dir}/{ra_dir}/{sub_chunk_name}.mrg.zst"
+    json_url = f"{DR2_BASE_URL}{dec_dir}/{ra_dir}/{sub_chunk_name}.json.tgz"
+    return mrg_url, json_url
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--ra', type=int, default=0, help='Right Ascension (0-359)')
+    parser.add_argument('--dec', type=int, default=30, help='Declination (-90 to 89)')
+    args = parser.parse_args()
+    
+    ra = args.ra
+    dec = args.dec
+    dec_sign = '+' if dec >= 0 else '-'
+    cell_name = f"{ra:03d}{dec_sign}{abs(dec):02d}"
+    dec_dir = f"dec{dec_sign}{abs(dec):02d}"
+    
     os.makedirs(DATA_DIR, exist_ok=True)
     
-    # 1. Download VizieR table J/AJ/156/241/table4 if not cached
-    vizier_tsv_path = os.path.join(DATA_DIR, "vizier_table4.tsv")
-    download_file(VIZIER_URL, vizier_tsv_path)
+    # 1. Download .gid3 manifest file
+    gid3_filename = f"{cell_name}.gid3"
+    gid3_url = f"{DR2_BASE_URL}{dec_dir}/{ra:03d}/{gid3_filename}"
+    gid3_path = os.path.join(DATA_DIR, gid3_filename)
     
-    # 2. Parse datasets
-    viz_stars = parse_vizier_tsv(vizier_tsv_path)
-    gid3_path = os.path.join(DATA_DIR, "000+30.gid3")
+    print(f"[{cell_name}] Checking manifest cell file...")
+    if not download_file(gid3_url, gid3_path):
+        print(f"[{cell_name}] Cell manifest not found on server. Exiting.")
+        # Write empty manifest to avoid breaking merge
+        with open(os.path.join(DATA_DIR, f"manifest_{cell_name}.csv"), 'w') as f:
+            f.write("ATLAS_ID,Gaia_DR3_ID,RA,Dec,mrg_url,json_url,class,ATOID\n")
+        return
+        
     manifest_stars = parse_manifest_gid3(gid3_path)
-    
-    # 3. Crossmatch using coordinates
-    print("Performing crossmatch (3 arcsecond tolerance)...")
-    matched_records = []
-    # 3 arcseconds in degrees is 3.0 / 3600.0 = 0.000833 deg
-    tolerance = 3.0 / 3600.0
-    cos_dec = math.cos(math.radians(30.0))
-    
-    for v_star in viz_stars:
-        v_ra = float(v_star['RAJ2000'])
-        v_dec = float(v_star['DEJ2000'])
-        v_class = v_star['Class'].strip()
-        v_atoid = v_star['ATOID'].strip()
+    if not manifest_stars:
+        print(f"[{cell_name}] No stars in manifest file.")
+        with open(os.path.join(DATA_DIR, f"manifest_{cell_name}.csv"), 'w') as f:
+            f.write("ATLAS_ID,Gaia_DR3_ID,RA,Dec,mrg_url,json_url,class,ATOID\n")
+        return
+
+    # 2. Get comparison CSV filename
+    comp_file = get_comparison_csv_filename(ra)
+    if not comp_file:
+        print(f"[{cell_name}] No comparison file found covering RA {ra}.")
+        return
         
-        # Find closest star in manifest
-        best_match = None
-        min_dist = float('inf')
+    comp_path = os.path.join(DATA_DIR, comp_file)
+    comp_url = f"{DR1_BASE_URL}{comp_file}"
+    print(f"[{cell_name}] Ensuring comparison catalog {comp_file} is downloaded...")
+    download_file(comp_url, comp_path)
+    
+    # 3. Read variable stars from comparison CSV
+    print(f"[{cell_name}] Loading variable stars in coordinate cell range...")
+    var_stars = {}
+    with open(comp_path, 'r') as f:
+        reader = csv.reader(f)
+        header = next(reader)
+        # Find column indices
+        idx_atoid = header.index('ATO_ID')
+        idx_ra = header.index('ra')
+        idx_dec = header.index('dec')
+        idx_class = header.index('CLASS')
         
-        for m_star in manifest_stars:
-            d_ra = (v_ra - m_star['ra']) * cos_dec
-            d_dec = v_dec - m_star['dec']
-            dist = math.sqrt(d_ra**2 + d_dec**2)
-            
-            if dist < min_dist:
-                min_dist = dist
-                best_match = m_star
+        for row in reader:
+            try:
+                v_ra = float(row[idx_ra])
+                v_dec = float(row[idx_dec])
+                # Check if inside our 1-degree box
+                if (ra <= v_ra < ra + 1.0) and (dec <= v_dec < dec + 1.0):
+                    v_atoid = row[idx_atoid]
+                    var_stars[v_atoid] = {
+                        'ra': v_ra,
+                        'dec': v_dec,
+                        'class': row[idx_class].strip()
+                    }
+            except (ValueError, IndexError):
+                continue
                 
-        if best_match and min_dist <= tolerance:
-            # We have a match!
-            sub_chunk = get_sub_chunk_name(v_ra, v_dec)
-            
-            # Construct URLs
-            mrg_url = f"{IFA_BASE_URL}dec+30/000/{sub_chunk}.mrg.zst"
-            json_url = f"{IFA_BASE_URL}dec+30/000/{sub_chunk}.json.tgz"
-            
-            matched_records.append({
-                'ATLAS_ID': best_match['object_id'],
-                'Gaia_DR3_ID': best_match['gaia_dr3_source_id'],
-                'RA': f"{v_ra:.5f}",
-                'Dec': f"{v_dec:.5f}",
-                'mrg_url': mrg_url,
-                'json_url': json_url,
-                'class': v_class,
-                'sub_chunk': sub_chunk,
-                'ATOID': v_atoid
-            })
-            print(f"Matched {v_atoid} -> {best_match['object_id']} (Class: {v_class}, Dist: {min_dist*3600:.2f} arcsec)")
-            
-    print(f"Crossmatch complete. Matched {len(matched_records)} stars out of {len(viz_stars)} candidates.")
+    print(f"[{cell_name}] Found {len(var_stars)} target variable stars in DR1 CSV.")
+    if not var_stars:
+        with open(os.path.join(DATA_DIR, f"manifest_{cell_name}.csv"), 'w') as f:
+            f.write("ATLAS_ID,Gaia_DR3_ID,RA,Dec,mrg_url,json_url,class,ATOID\n")
+        return
+
+    # 4. Perform fuzzy join
+    print(f"[{cell_name}] Performing local fuzzy join...")
+    matched_records = []
+    for m_star in manifest_stars:
+        m_id = m_star['object_id']
+        for v_atoid, v_data in var_stars.items():
+            if fuzzy_match(m_id, v_data['ra'], v_data['dec']):
+                sub_chunk = get_sub_chunk_name(v_data['ra'], v_data['dec'])
+                mrg_url, json_url = get_sub_chunk_urls(ra, dec, sub_chunk)
+                
+                matched_records.append({
+                    'ATLAS_ID': m_id,
+                    'Gaia_DR3_ID': m_star['gaia_dr3_source_id'],
+                    'RA': f"{v_data['ra']:.5f}",
+                    'Dec': f"{v_data['dec']:.5f}",
+                    'mrg_url': mrg_url,
+                    'json_url': json_url,
+                    'class': v_data['class'],
+                    'sub_chunk': sub_chunk,
+                    'ATOID': v_atoid
+                })
+                break
+                
+    print(f"[{cell_name}] Matched {len(matched_records)} stars.")
     
-    # 4. Download and cache required sub-chunk files
-    sub_chunks_to_download = set(r['sub_chunk'] for r in matched_records)
-    print(f"Required sub-chunks to cache: {sub_chunks_to_download}")
-    for chunk in sub_chunks_to_download:
-        mrg_url = f"{IFA_BASE_URL}dec+30/000/{chunk}.mrg.zst"
-        json_url = f"{IFA_BASE_URL}dec+30/000/{chunk}.json.tgz"
-        
+    # 5. Download and cache sub-chunk files for matched stars
+    sub_chunks = set(r['sub_chunk'] for r in matched_records)
+    for chunk in sub_chunks:
+        mrg_url, json_url = get_sub_chunk_urls(ra, dec, chunk)
         download_file(mrg_url, os.path.join(DATA_DIR, f"{chunk}.mrg.zst"))
         download_file(json_url, os.path.join(DATA_DIR, f"{chunk}.json.tgz"))
         
-    # 5. Download and cache the large comparison CSV file
-    comparison_csv = "atlas_lc_dr1_000-009.csv"
-    comparison_url = f"{DR1_BASE_URL}{comparison_csv}"
-    download_file(comparison_url, os.path.join(DATA_DIR, comparison_csv))
-    
-    # 6. Extract comparison light curves for our matched stars
-    print("Extracting variable star light curves from the 1.9 GB file...")
+    # 6. Extract comparison light curves to cell file
     target_atoids = set(r['ATOID'] for r in matched_records)
-    var_lc_path = os.path.join(DATA_DIR, "atlas_var_light_curves.csv")
-    with open(os.path.join(DATA_DIR, comparison_csv), 'r') as f_in, open(var_lc_path, 'w', newline='') as f_out:
+    cell_lc_path = os.path.join(DATA_DIR, f"atlas_var_light_curves_{cell_name}.csv")
+    with open(comp_path, 'r') as f_in, open(cell_lc_path, 'w', newline='') as f_out:
         reader = csv.reader(f_in)
         writer = csv.writer(f_out)
         header = next(reader)
@@ -200,13 +263,10 @@ def main():
         for row in reader:
             if row[0] in target_atoids:
                 writer.writerow(row)
-    print(f"Extracted light curves to {var_lc_path}")
-    
-    # 7. Output the manifest CSV
-    manifest_csv_path = os.path.join(DATA_DIR, "manifest.csv")
-    print(f"Writing manifest CSV to {manifest_csv_path}...")
-    
-    with open(manifest_csv_path, 'w', newline='') as f:
+                
+    # 7. Write cell manifest
+    cell_manifest_path = os.path.join(DATA_DIR, f"manifest_{cell_name}.csv")
+    with open(cell_manifest_path, 'w', newline='') as f:
         writer = csv.writer(f)
         writer.writerow(['ATLAS_ID', 'Gaia_DR3_ID', 'RA', 'Dec', 'mrg_url', 'json_url', 'class', 'ATOID'])
         for r in matched_records:
@@ -215,7 +275,7 @@ def main():
                 r['mrg_url'], r['json_url'], r['class'], r['ATOID']
             ])
             
-    print("Manifest generation complete!")
+    print(f"[{cell_name}] Processing complete.")
 
 if __name__ == "__main__":
     main()
