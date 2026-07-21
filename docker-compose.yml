@@ -7,10 +7,12 @@ services:
     ports:
       - "${API_PORT:-5000}:5000"
     environment:
-      - PORT=5000
-      - DATA_DIR=${DATA_DIR:-/scratch/atlas-lc/data}
+      - API_PORT=${API_PORT:-5000}:5000
+      - DATA_DIR=/atlas/data
     volumes:
-      - .:/scratch/atlas-lc
+      - ${DATA_DIR}:/atlas/data
+      - ./manifest:/atlas/manifest
+      - ./api:/atlas/api
     command: python3 api/app.py
     restart: unless-stopped
 
@@ -22,10 +24,13 @@ services:
     ports:
       - "${NOTEBOOK_PORT:-8888}:8888"
     environment:
-      - DATA_DIR=${DATA_DIR:-/scratch/atlas-lc/data}
+      - NOTEBOOK_PORT=${NOTEBOOK_PORT:-8888}:8888
+      - DATA_DIR=/atlas/data
     volumes:
-      - .:/scratch/atlas-lc
-    command: jupyter notebook --ip=0.0.0.0 --port=8888 --no-browser --NotebookApp.token='' --NotebookApp.password=''
+      - ${DATA_DIR}:/atlas/data
+      - ./notebook:/atlas/notebook
+      - ./manifest:/atlas/manifest
+    command: jupyter notebook --ip=0.0.0.0 --port=$NOTEBOOK_PORT --no-browser --NotebookApp.token='' --NotebookApp.password=''
     restart: unless-stopped
 
   manifest:
@@ -34,7 +39,8 @@ services:
       dockerfile: Dockerfile
     container_name: atlas_manifest
     environment:
-      - DATA_DIR=${DATA_DIR:-/scratch/atlas-lc/data}
+      - DATA_DIR=/atlas/data
     volumes:
-      - .:/scratch/atlas-lc
+      - ./data:/atlas/data
+      - ./manifest:/atlas/manifest
     command: python3 manifest/make_manifest.py --num_workers 4

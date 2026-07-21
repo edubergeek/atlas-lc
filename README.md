@@ -44,7 +44,7 @@ Default environment variables defined in `.env`:
 ```env
 API_PORT=5000
 NOTEBOOK_PORT=8888
-DATA_DIR=/scratch/atlas-lc/data
+DATA_DIR=/data
 ```
 
 ### Starting Container Services
@@ -71,12 +71,12 @@ docker compose down
 To run `make_manifest.py` using Docker Compose to produce the full manifest of the sky (or specific RA/Dec slices):
 
 ```bash
-docker compose run --rm manifest bash -c "cd /scratch/atlas-lc && python3 manifest/make_manifest.py --num_workers 12 --ra-start 0 --ra-end 2 --dec-start 30 --dec-end 32"
+docker compose run --rm atlas_manifest bash -c "python3 manifest/make_manifest.py --num_workers 12 --ra-start 0 --ra-end 9 --dec-start 30 --dec-end 32"
 ```
 
 During development, any Python script can be executed inside the container environment using:
 ```bash
-docker compose run --rm <service> bash -c "cd /scratch/atlas-lc && python3 <script_name>"
+docker compose run --rm <service> bash -c "python3 <script_name>"
 ```
 
 ---
@@ -117,5 +117,5 @@ Key notebooks available in `notebooks/`:
 
 To programmatically regenerate the demo notebook:
 ```bash
-docker compose run --rm notebook bash -c "cd /scratch/atlas-lc && python3 automation/create_api_demo_notebook.py"
+docker compose run --rm notebook bash -c "python3 automation/create_api_demo_notebook.py"
 ```

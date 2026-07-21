@@ -12,25 +12,25 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Create a non-root user and group for container runtime security
-RUN groupadd -g 1000 atlasuser && \
-    useradd -u 1000 -g atlasuser -m -s /bin/bash atlasuser
+RUN groupadd -g 1000 atlas && \
+    useradd -u 1000 -g atlas -m -s /bin/bash atlas
 
-WORKDIR /scratch/atlas-lc
+WORKDIR /atlas
 
 # Install Python dependencies
-COPY requirements.txt /scratch/atlas-lc/requirements.txt
+COPY requirements.txt /atlas/requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy application files
-COPY . /scratch/atlas-lc
+COPY ./api /atlas
 
 # Ensure ownership by non-root user
-RUN chown -R atlasuser:atlasuser /scratch/atlas-lc
+RUN chown -R atlas:atlas /atlas
 
 # Switch to non-root user account
-USER atlasuser
+USER atlas
 
 # Default PATH
-ENV PATH="/home/atlasuser/.local/bin:${PATH}"
+ENV PATH="/home/atlas/.local/bin:${PATH}"
 
 CMD ["python3", "api/app.py"]
