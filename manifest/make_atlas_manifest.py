@@ -56,7 +56,7 @@ def get_comparison_csv_filename(ra):
     else:
         # Fetch file list from server
         try:
-            url = "http://dtn-itc.ifa.hawaii.edu/atlas/dr1/"
+            url = DR1_BASE_URL
             r = requests.get(url, timeout=30)
             r.raise_for_status()
             import re
