@@ -6,106 +6,116 @@ A Python development project for downloading, parsing, and exploring ATLAS (Aste
 
 ```
 atlas-lc/
+├── .env                   # Environment configuration (ports, data paths)
 ├── .gitignore             # Configured to ignore local datasets (data/)
+├── Dockerfile             # Multi-stage Docker build with non-root security (atlasuser)
+├── docker-compose.yml     # Container orchestration for API, Notebook, and Manifest services
 ├── requirements.txt       # Python package dependencies
-├── download_data.py       # CLI script to download data from the ATLAS servers
-├── notebooks/
-│   └── explore.ipynb      # Jupyter Notebook walking through data analysis and GP fits
-└── data/                  # [Ignored in Git] Local storage for downloaded astronomy files
-    ├── 000+30.gid3        # Manifest file
-    ├── 000.0+30.0.json.tgz # Metadata JSONs
-    └── 000.0+30.0.mrg.zst # Compressed light curves (pandas parses natively)
+├── manifest/              # Package for sky manifest generation
+│   ├── __init__.py
+│   ├── download_data.py   # CLI script to download data from ATLAS servers
+│   ├── make_atlas_manifest.py # Single cell fuzzy matching manifest builder
+│   └── make_manifest.py   # Parallel master manifest builder driver
+├── api/                   # REST API service package
+│   ├── __init__.py
+│   └── app.py             # Flask REST API server (/health endpoint and stubs)
+├── automation/            # Setup & notebook generator automation scripts
+│   ├── __init__.py
+│   ├── create_api_demo_notebook.py # Programmatically generates api_demo.ipynb
+│   ├── create_notebook.py # Exploration notebook generator
+│   └── create_viz_notebook.py     # Visualization notebook generator
+├── notebooks/             # Interactive Jupyter Notebooks
+│   ├── api_demo.ipynb     # API validation and health check demonstration notebook
+│   ├── atlas_light_curve_viz.ipynb # Phased light curve visualization notebook
+│   └── explore.ipynb      # Initial data analysis and GP fits notebook
+└── data/                  # [Ignored in Git] Local cache storage for astronomy data files
 ```
 
-## Installation
+## Docker Compose Orchestration & Runtime Security
 
-Install the required scientific Python libraries using `pip`:
+Iteration 4 introduces Docker Compose orchestration to provide a reproducible, secure runtime environment.
+
+### Security Highlights
+- **Non-Root Account**: Container processes execute under a dedicated non-root user account (`atlasuser` / UID 1000) inside the container namespace.
+- **Environment Isolation**: Port mappings and data paths are parameterized via the `.env` file.
+
+### Environment Configuration (`.env`)
+Default environment variables defined in `.env`:
+```env
+API_PORT=5000
+NOTEBOOK_PORT=8888
+DATA_DIR=/scratch/atlas-lc/data
+```
+
+### Starting Container Services
+To build and launch the persistent services (`api` and `notebook`) in detached mode:
 
 ```bash
-pip install -r requirements.txt
+docker compose up -d
 ```
 
-The core dependencies include:
-- `pandas` & `numpy` (for fast data frame loading and manipulation)
-- `zstandard` (required by pandas for native `.zst` decompression)
-- `astropy` (for astronomical coordinate calculations)
-- `scikit-learn` (for Gaussian Process Regression modeling of variability)
-- `matplotlib` (for light curve plotting)
-- `jupyter` (for running the exploration notebook - assume jupyter is installed in the container/environment)
+Check running container status:
+```bash
+docker compose ps
+```
 
-## Data Downloading
+To stop services:
+```bash
+docker compose down
+```
 
-Use `download_data.py` to retrieve ATLAS dataset files for a 1-degree area. The script supports downloading specific sub-chunks or all 25 sub-chunks inside the area.
+---
 
-### Usage
+## Running Sky Manifest Generation via Docker Compose
+
+To run `make_manifest.py` using Docker Compose to produce the full manifest of the sky (or specific RA/Dec slices):
 
 ```bash
-# Download the manifest and a single 0.2 x 0.2 degree sub-chunk (default: 000.0+30.0)
-python3 download_data.py --dec dec+30 --ra 000 --sub-ra 000.0 --sub-dec +30.0
-
-# Download the manifest and ALL 25 sub-chunks for a 1-degree area (approx. 570 MB)
-python3 download_data.py --dec dec+30 --ra 000 --all
+docker compose run --rm manifest bash -c "cd /scratch/atlas-lc && python3 manifest/make_manifest.py --num_workers 12 --ra-start 0 --ra-end 2 --dec-start 30 --dec-end 32"
 ```
 
-### CLI Arguments
-*   `--dec`: Declination slice folder (e.g. `dec+30` or `+30`).
-*   `--ra`: Right Ascension 1-degree folder (e.g. `000`).
-*   `--sub-ra`: Sub-chunk Right Ascension (e.g., `000.0`).
-*   `--sub-dec`: Sub-chunk Declination (e.g., `+30.0`).
-*   `--all`: Flag to download all 25 sub-chunks inside the RA/Dec grid.
-*   `--dest-dir`: Output directory for downloads (default: `data`).
-
-## Data Exploration Notebook
-
-The notebook `notebooks/explore.ipynb` guides you through:
-1.  **Parsing Manifests**: A custom parser handles variable-field columns where objects have zero or multiple Gaia DR3 cross-matches.
-2.  **Native ZStandard Loading**: Loads the large 850k-line light curve data frame directly from `000.0+30.0.mrg.zst` in seconds.
-3.  **Tarball Metadata Extraction**: Reads JSON object files on the fly from the `.json.tgz` archive without extracting them to disk.
-4.  **Astronomical Plots**: Visualizes coordinates and plots magnitude vs time with inverted y-axes (brighter sources plotted upwards) and error bars.
-5.  **Phase Folding & Gaussian Process Regression**: Extracts the primary variability period from metadata, folds the light curve in phase, and uses `scikit-learn`'s `GaussianProcessRegressor` with a periodic kernel (`ExpSineSquared`) to generate a smooth model of the source's variability.
-
-To open the notebook server:
+During development, any Python script can be executed inside the container environment using:
 ```bash
-jupyter notebook
+docker compose run --rm <service> bash -c "cd /scratch/atlas-lc && python3 <script_name>"
 ```
-Then navigate to `notebooks/explore.ipynb` in the browser.
 
-## Iteration 3: Parallel Variable Star Light Curve Visualizer
+---
 
-Iteration 3 refactors the pipeline to eliminate third-party VizieR spatial crossmatching API dependencies by performing local **fuzzy coordinate joins** based on coordinates encoded in the ATLAS and ATLAS-VAR IDs. It also adds a parallel driver script (`make_manifest.py`) to process 1-degree sky cells concurrently.
+## REST API Service
 
-### Added Component Files
+The REST API service runs in the `api` container on port `5000` (or `API_PORT` from `.env`).
 
-- **`make_atlas_manifest.py`**: Refactored to accept `--ra` and `--dec` targeting arguments. It performs a local fuzzy coordinate join between target objects and original ATLAS-VAR stars, cache required sub-chunks, and output cell-level data.
-- **`make_manifest.py`**: A master parallel execution driver that partitions cells, runs them concurrently using `num_workers`, manages cache eviction to prevent disk overflow, and merges all results into `data/manifest.csv` and `data/atlas_var_light_curves.csv`.
-- **`create_viz_notebook.py`**: Programmatically generates the visualizer notebook.
-- **`notebooks/atlas_light_curve_viz.ipynb`**: The interactive visualizer notebook, plotting up to 4 exemplars of *every* variable class present in the consolidated manifest.
-- **`walkthrough.md`**: Developer overview documentation.
+### Health Endpoint
+- **URL**: `GET http://localhost:5000/health`
+- **Response**:
+  ```json
+  {
+    "status": "ok",
+    "service": "atlas-lc-api",
+    "version": "4.0.0",
+    "data_dir": "/scratch/atlas-lc/data"
+  }
+  ```
 
-### Usage Instructions
+### Stubs
+- `GET /metadata/<objid>`: Metadata retrieval stub.
+- `GET /timeseries/<objid>`: Light curve time series retrieval stub.
 
-To run the Iteration 3 components:
+---
 
-1.  **Generate Consolidated Manifest and Cache Data**:
-    Run the following command on the server to execute the parallel manifest driver script:
-    ```bash
-    docker exec -it nvpt-gpu-1 bash -c "cd /scratch/atlas-lc && python3 make_manifest.py --num_workers 12 --ra-start 0 --ra-end 2 --dec-start 30 --dec-end 32"
-    ```
-    This script will:
-    - Group target cells by their parent comparison CSV file.
-    - Concurrently run `make_atlas_manifest.py` for each cell (in this test, RA `0` to `2`, Dec `30` to `32`).
-    - Perform local fuzzy joins, correctly wrapping RA at the $360$ degree boundary and handling equator crossings.
-    - Evict large cache files dynamically if free disk space drops below 30 GB.
-    - Merge cell results into `data/manifest.csv` and `data/atlas_var_light_curves.csv` and clean up temporary files.
+## Jupyter Notebook Server
 
-2.  **Generate the Visualizer Notebook**:
-    Run the generator script to create the visualizer notebook:
-    ```bash
-    docker exec -it nvpt-gpu-1 bash -c "cd /scratch/atlas-lc && python3 create_viz_notebook.py"
-    ```
+The Jupyter Notebook server runs in the `notebook` container on port `8888` (or `NOTEBOOK_PORT` from `.env`).
 
-3.  **Access the Visualizer Notebook**:
-    Access the notebook server in your local browser using the URL:
-    `http://localhost:8888/` (from the local machine or remote host port forwarding).
-    Open and run **`notebooks/atlas_light_curve_viz.ipynb`** to visualize exemplars of all variable star classes. Use the search cell at the bottom of the notebook to search by Gaia DR3 Source ID.
+Access notebooks via local browser at:
+`http://localhost:8888/`
 
+Key notebooks available in `notebooks/`:
+1. **`notebooks/api_demo.ipynb`**: Demonstrates and validates the REST API `/health` endpoint and stubs.
+2. **`notebooks/atlas_light_curve_viz.ipynb`**: Visualizes folded light curves across variable star classes.
+3. **`notebooks/explore.ipynb`**: Demonstrates baseline Lomb-Scargle analysis and Gaussian Process regression.
+
+To programmatically regenerate the demo notebook:
+```bash
+docker compose run --rm notebook bash -c "cd /scratch/atlas-lc && python3 automation/create_api_demo_notebook.py"
+```

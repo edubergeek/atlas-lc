@@ -1,71 +1,120 @@
-# Developer Walkthrough - Iteration 3
+# Developer Walkthrough - Iteration 4: Directory Structure and Docker Compose
 
-This walkthrough provides a high-level overview of the ATLAS Light Curve Iteration 3 code and parallel data pipeline. It is designed to help new developers understand the architecture and quickly get up to speed.
+This walkthrough provides a high-level technical overview of the reorganized ATLAS Light Curve architecture, Docker Compose orchestration, container security, REST API service, and notebook automation introduced in Iteration 4.
 
-## Architecture Overview
-
-The Iteration 3 pipeline is structured to eliminate third-party VizieR spatial crossmatching API dependencies by doing a local **fuzzy join** based on coordinates encoded in the ATLAS and ATLAS-VAR IDs. It supports parallel execution across 1-degree sky cells.
+## System Architecture Overview
 
 ```mermaid
 graph TD
-    ML[make_manifest.py] -->|Spawns parallel workers| MC[make_atlas_manifest.py]
-    G[data/cell_name.gid3] --> MC
-    CC[data/atlas_lc_dr1_*.csv] --> MC
-    MC -->|Fuzzy Join| MC_C[data/manifest_cell_name.csv]
-    MC -->|Extract Light Curves| LC_C[data/atlas_var_light_curves_cell_name.csv]
-    MC -->|Download Sub-chunks| SC[data/*.mrg.zst & data/*.json.tgz]
-    MC_C -->|Merge| MM[data/manifest.csv]
-    LC_C -->|Merge| ML_M[data/atlas_var_light_curves.csv]
-    MM --> NB[notebooks/atlas_light_curve_viz.ipynb]
-    ML_M --> NB
+    subgraph Container Runtime (Docker Compose)
+        subgraph API Container
+            API[api/app.py - Flask REST API]
+            HEALTH[/health Endpoint]
+            STUBS[Endpoint Stubs]
+            API --> HEALTH
+            API --> STUBS
+        end
+
+        subgraph Notebook Container
+            JUP[Jupyter Notebook Server]
+            DEMO[notebooks/api_demo.ipynb]
+            VIZ[notebooks/atlas_light_curve_viz.ipynb]
+            JUP --> DEMO
+            JUP --> VIZ
+            DEMO -->|HTTP GET /health| API
+        end
+
+        subgraph Manifest Service
+            MM[manifest/make_manifest.py] -->|Spawns parallel workers| MC[manifest/make_atlas_manifest.py]
+            MC -->|Fuzzy Join| MAN[data/manifest.csv]
+        end
+    end
 ```
 
 ---
 
-## 1. Local Fuzzy Coordinate Join
+## 1. Package Reorganization
 
-Rather than using spatial queries on remote servers, the join is done locally:
-- Right Ascension and Declination are parsed from the ATLAS ID strings (e.g. `S0005639+300768` -> `0.56390` RA, `30.07680` Dec) and the original `ATO_ID` from `atlas_lc_dr1` CSV files (e.g., `J000.5639+30.0767`).
-- The coordinates are scaled to $10000$ decimal degrees and compared as integers.
-- **Fuzzy Condition**:
-  - Declination difference (signed, to correctly handle equator crossings) is $\le 1$ digit.
-  - Right Ascension difference (with modulo $3600000$ to handle carrying across the $0/360$ degree boundary) is $\le 1$ digit.
-- If both match, the star is joined.
+The codebase is organized into distinct Python package modules:
+
+1. **`manifest/`**:
+   - `make_manifest.py`: Master driver for parallel sky cell manifest creation. Uses `./make_atlas_manifest.py` to launch workers for 1-degree coordinate cells.
+   - `make_atlas_manifest.py`: Executes fuzzy coordinate joins for target 1-degree sky cells.
+   - `download_data.py`: Command-line utility to retrieve data files directly from ATLAS archives.
+
+2. **`api/`**:
+   - `app.py`: Flask REST API providing web service endpoints. Listens on port `5000` (`API_PORT`).
+
+3. **`automation/`**:
+   - `create_api_demo_notebook.py`: Programmatically generates `notebooks/api_demo.ipynb`.
+   - `create_viz_notebook.py`: Programmatically generates `notebooks/atlas_light_curve_viz.ipynb`.
+   - `create_notebook.py`: Exploration notebook generator.
+
+4. **`notebooks/`**:
+   - `api_demo.ipynb`: Interactive notebook validating the API service.
+   - `atlas_light_curve_viz.ipynb`: Interactive phased light curve visualizer notebook.
+   - `explore.ipynb`: Initial data exploration notebook.
 
 ---
 
-## 2. Command Line Targeting (`make_atlas_manifest.py`)
+## 2. Container Security & Docker Compose
 
-The manifest builder is targeting a single 1-degree sky cell:
+### Security Model
+- **Non-Root Account**: Container processes execute under the `atlasuser` account (`UID 1000`, `GID 1000`). Root privileges are restricted inside the container namespace.
+- **Environment Configuration**: Runtime variables (ports, paths) are managed via `.env`:
+  ```env
+  API_PORT=5000
+  NOTEBOOK_PORT=8888
+  DATA_DIR=/scratch/atlas-lc/data
+  ```
+
+### Container Services
+- **`api`**: Runs `python3 api/app.py` bound to `${API_PORT}:5000`.
+- **`notebook`**: Runs `jupyter notebook` bound to `${NOTEBOOK_PORT}:8888`.
+- **`manifest`**: One-off container definition for running batch manifest generation.
+
+---
+
+## 3. REST API Implementation
+
+The REST API service (`api/app.py`) provides structured JSON responses:
+
+- **Health Check (`GET /health`)**:
+  Returns service status, version, and resolved data directory.
+  ```json
+  {
+    "status": "ok",
+    "service": "atlas-lc-api",
+    "version": "4.0.0",
+    "data_dir": "/scratch/atlas-lc/data"
+  }
+  ```
+- **Stub Endpoints**:
+  - `GET /metadata/<objid>`: Returns 501 `not_implemented` status for metadata queries.
+  - `GET /timeseries/<objid>`: Returns 501 `not_implemented` status for light curve queries.
+
+---
+
+## 4. Developer Workflows & Commands
+
+### Running Services with Docker Compose
 ```bash
-python3 make_atlas_manifest.py --ra <ra> --dec <dec>
+# Start background services
+docker compose up -d
+
+# Check service logs
+docker compose logs -f api
+
+# Stop background services
+docker compose down
 ```
-- It downloads the `.gid3` file for the cell if not cached.
-- Downloads the parent comparison CSV file `atlas_lc_dr1_*.csv` covering the cell's RA.
-- Filters variable stars inside the cell, performs the local fuzzy join, caches required sub-chunk files (`.mrg.zst` and `.json.tgz`), and writes cell-level outputs `data/manifest_{cell}.csv` and `data/atlas_var_light_curves_{cell}.csv`.
 
----
+### Running Manifest Generation in Docker
+```bash
+docker compose run --rm manifest bash -c "cd /scratch/atlas-lc && python3 manifest/make_manifest.py --num_workers 12 --ra-start 0 --ra-end 2 --dec-start 30 --dec-end 32"
+```
 
-## 3. Parallel Master Execution (`make_manifest.py`)
-
-To process the entire sky (or specific slices), `make_manifest.py` acts as a driver:
-- Accepts `--num_workers` (e.g. 12) for parallelization.
-- Groups cells by comparison CSV files to download and process cells sharing the same CSV sequentially.
-- **Cache Eviction**: Dynamically checks disk space using `shutil.disk_usage()`. If free space drops below 30 GB, it deletes processed large CSV files to keep the disk footprint minimal.
-- Merges all individual cell outputs into single master `data/manifest.csv` and `data/atlas_var_light_curves.csv` files, then removes cell-level temporary files.
-
----
-
-## Developer Operations (How to run)
-
-To run the pipeline on the server context (`moana` / `aragorn`):
-1. **Generate Sky Manifest (Parallel)**:
-   ```bash
-   docker exec -it nvpt-gpu-1 bash -c "cd /scratch/atlas-lc && python3 make_manifest.py --num_workers 12 --ra-start 0 --ra-end 2 --dec-start 30 --dec-end 32"
-   ```
-2. **Generate the Visualizer Notebook**:
-   ```bash
-   docker exec -it nvpt-gpu-1 bash -c "cd /scratch/atlas-lc && python3 create_viz_notebook.py"
-   ```
-3. **Open Jupyter Notebook server**:
-   Access the server via your browser at `http://localhost:8888/` (locally or using port forwarding).
+### Regenerating Notebooks
+```bash
+docker compose run --rm notebook bash -c "cd /scratch/atlas-lc && python3 automation/create_api_demo_notebook.py"
+```

@@ -21,7 +21,7 @@ import requests
 
 DR2_BASE_URL = "http://dtn-itc.ifa.hawaii.edu/atlas/lc/"
 DR1_BASE_URL = "http://dtn-itc.ifa.hawaii.edu/atlas/dr1/"
-DATA_DIR = "data"
+DATA_DIR = os.getenv("DATA_DIR", "data")
 
 def download_file(url, dest_path):
     if os.path.exists(dest_path):

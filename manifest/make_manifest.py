@@ -21,7 +21,7 @@ from multiprocessing import Pool
 
 DR2_BASE_URL = "http://dtn-itc.ifa.hawaii.edu/atlas/lc/"
 DR1_BASE_URL = "http://dtn-itc.ifa.hawaii.edu/atlas/dr1/"
-DATA_DIR = "data"
+DATA_DIR = os.getenv("DATA_DIR", "data")
 
 def get_comparison_csv_filename(ra):
     """Find which comparison CSV file covers the target RA."""
@@ -56,8 +56,14 @@ def run_cell_manifest(args_tuple):
     dec_sign = '+' if dec >= 0 else '-'
     cell_name = f"{ra:03d}{dec_sign}{abs(dec):02d}"
     
+    # Locate make_atlas_manifest.py in the same directory as this script
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    target_script = os.path.join(script_dir, "make_atlas_manifest.py")
+    if not os.path.exists(target_script):
+        target_script = "./make_atlas_manifest.py"
+
     cmd = [
-        "python3", "make_atlas_manifest.py",
+        "python3", target_script,
         "--ra", str(ra),
         "--dec", str(dec),
         "--match", "5"
@@ -74,8 +80,13 @@ def run_cell_download(args_tuple):
     dec_sign = '+' if dec >= 0 else '-'
     cell_name = f"{ra:03d}{dec_sign}{abs(dec):02d}"
     
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    target_script = os.path.join(script_dir, "make_atlas_manifest.py")
+    if not os.path.exists(target_script):
+        target_script = "./make_atlas_manifest.py"
+
     cmd = [
-        "python3", "make_atlas_manifest.py",
+        "python3", target_script,
         "--ra", str(ra),
         "--dec", str(dec),
         "--dr1"
