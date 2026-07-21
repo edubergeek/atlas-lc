@@ -10,6 +10,8 @@ Groups cells by comparison CSV range to optimize disk space and bandwidth.
 
 import os
 import csv
+import sys
+from pathlib import Path
 import json
 import shutil
 import argparse
@@ -57,7 +59,8 @@ def run_cell_manifest(args_tuple):
     cmd = [
         "python3", "make_atlas_manifest.py",
         "--ra", str(ra),
-        "--dec", str(dec)
+        "--dec", str(dec),
+        "--match", "5"
     ]
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, check=True)
@@ -66,14 +69,32 @@ def run_cell_manifest(args_tuple):
     except subprocess.CalledProcessError as e:
         return (ra, dec, False, f"Failed cell {cell_name}: {e.stderr}")
 
-def clean_cache_if_low_space(comp_file):
+def run_cell_download(args_tuple):
+    ra, dec = args_tuple
+    dec_sign = '+' if dec >= 0 else '-'
+    cell_name = f"{ra:03d}{dec_sign}{abs(dec):02d}"
+    
+    cmd = [
+        "python3", "make_atlas_manifest.py",
+        "--ra", str(ra),
+        "--dec", str(dec),
+        "--dr1"
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        # Parse output line count of matched stars if printed
+        return (ra, dec, True, f"Successfully downloaded DR1 csv for {cell_name}")
+    except subprocess.CalledProcessError as e:
+        return (ra, dec, False, f"Failed cell {cell_name}: {e.stderr}")
+
+def clean_cache_if_low_space(comp_file, threshold=30):
     filepath = os.path.join(DATA_DIR, comp_file)
     if not os.path.exists(filepath):
         return
     # Check disk space in data directory
     total, used, free = shutil.disk_usage(DATA_DIR)
-    # Evict large cache file if free space is less than 30 GB
-    if free < 30 * 1024 * 1024 * 1024:
+    # Evict large cache file if free space is less than threshold GB
+    if free < threshold * 1024 * 1024 * 1024:
         print(f"Low disk space ({free / 1e9:.2f} GB free). Evicting large cache file: {filepath}")
         try:
             os.remove(filepath)
@@ -87,6 +108,7 @@ def main():
     parser.add_argument('--ra-end', type=int, default=360, help='End RA (0-360)')
     parser.add_argument('--dec-start', type=int, default=-90, help='Start Dec (-90 to 89)')
     parser.add_argument('--dec-end', type=int, default=90, help='End Dec (-90 to 90)')
+    parser.add_argument('--min-avail', type=int, default=30, help='Minimum available storage capacity for caching')
     args = parser.parse_args()
 
     num_workers = args.num_workers
@@ -115,6 +137,13 @@ def main():
     
     # 3. Process groups sequentially
     for comp_file, cell_list in sorted(grouped_cells.items()):
+        print(f"\nDownloading {comp_file} ...")
+        try:
+            result = run_cell_download(cell_list[0])
+        except OSError as e:
+            print(f"Error downloading DR1 csv file {comp_file}: {e}")
+        print(f"\nDownload {comp_file} oomplete")
+
         print(f"\nProcessing group {comp_file} ({len(cell_list)} cells)...")
         
         # Run worker pool for this group
@@ -126,8 +155,14 @@ def main():
             if not success:
                 print(msg)
                 
+        # Remove DR1 csv file
+        comp_path = os.path.join(DATA_DIR, comp_file)
+        f = Path(comp_path)
+        f.unlink(missing_ok=True)
+        print(f"\nRemoved {comp_file}")
+
         # Space cleanup check
-        clean_cache_if_low_space(comp_file)
+        clean_cache_if_low_space(comp_file, args.min_avail)
         
     # 4. Merge cell manifest CSV files
     manifest_header = 'ATLAS_ID,Gaia_DR3_ID,RA,Dec,mrg_url,json_url,class,ATOID\n'

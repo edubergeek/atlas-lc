@@ -12,8 +12,10 @@ Outputs individual cell manifest and light curves.
 
 import os
 import csv
+import sys
 import json
 import math
+from pathlib import Path
 import argparse
 import requests
 
@@ -93,7 +95,7 @@ def parse_manifest_gid3(gid3_path):
             })
     return records
 
-def fuzzy_match(obj_id, var_ra, var_dec):
+def fuzzy_match(obj_id, var_ra, var_dec, threshold=1):
     """
     Fuzzy coordinate matching by digit difference.
     Handles carry-overs and wraps RA at 360 degrees.
@@ -107,25 +109,26 @@ def fuzzy_match(obj_id, var_ra, var_dec):
     dec_str_2 = obj_id[sign_idx+1:]
     dec_sign_2 = obj_id[sign_idx]
     
+    implied_divisor = 10000.0
     try:
-        ra_val_2 = float(ra_str_2) / 10000.0
-        dec_val_2 = float(dec_sign_2 + dec_str_2) / 10000.0
+        ra_val_2 = float(ra_str_2) / implied_divisor
+        dec_val_2 = float(dec_sign_2 + dec_str_2) / implied_divisor
     except ValueError:
         return False
         
     # Scale to 10000 units and compare as integers
-    ra_int_1 = int(round(var_ra * 10000.0)) % 3600000
-    ra_int_2 = int(round(ra_val_2 * 10000.0)) % 3600000
+    ra_int_1 = int(round(var_ra * implied_divisor)) % 3600000
+    ra_int_2 = int(round(ra_val_2 * implied_divisor)) % 3600000
     
-    dec_int_1 = int(round(var_dec * 10000.0))
-    dec_int_2 = int(round(dec_val_2 * 10000.0))
+    dec_int_1 = int(round(var_dec * implied_divisor)) % 900000
+    dec_int_2 = int(round(dec_val_2 * implied_divisor)) % 900000
     
     diff_ra = abs(ra_int_1 - ra_int_2)
     diff_ra = min(diff_ra, 3600000 - diff_ra)
     
     diff_dec = abs(dec_int_1 - dec_int_2)
     
-    return (diff_ra <= 1) and (diff_dec <= 1)
+    return (diff_ra <= threshold) and (diff_dec <= threshold)
 
 def get_sub_chunk_name(ra, dec):
     # Determine 0.2 x 0.2 deg sub-chunk
@@ -146,6 +149,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--ra', type=int, default=0, help='Right Ascension (0-359)')
     parser.add_argument('--dec', type=int, default=30, help='Declination (-90 to 89)')
+    parser.add_argument('--match', type=int, default=1, help='Fuzzy match limit')
+    parser.add_argument('--cache', action='store_true', help="Cache downloaded files")
+    parser.add_argument('--dr1', action='store_true', help="Only download the DR1 csv")
     args = parser.parse_args()
     
     ra = args.ra
@@ -156,7 +162,23 @@ def main():
     
     os.makedirs(DATA_DIR, exist_ok=True)
     
-    # 1. Download .gid3 manifest file
+    # 1. Get comparison CSV filename
+    comp_file = get_comparison_csv_filename(ra)
+    if not comp_file:
+        print(f"[{cell_name}] No comparison file found covering RA {ra}.")
+        return
+        
+    comp_path = os.path.join(DATA_DIR, comp_file)
+    comp_url = f"{DR1_BASE_URL}{comp_file}"
+    print(f"[{cell_name}] Ensuring comparison catalog {comp_file} is downloaded...")
+    download_file(comp_url, comp_path)
+
+    if args.dr1:
+        print(f"[{cell_name}] DR1 csv download complete.")
+        sys.exit(0)
+
+    
+    # 2. Download .gid3 manifest file
     gid3_filename = f"{cell_name}.gid3"
     gid3_url = f"{DR2_BASE_URL}{dec_dir}/{ra:03d}/{gid3_filename}"
     gid3_path = os.path.join(DATA_DIR, gid3_filename)
@@ -175,18 +197,9 @@ def main():
         with open(os.path.join(DATA_DIR, f"manifest_{cell_name}.csv"), 'w') as f:
             f.write("ATLAS_ID,Gaia_DR3_ID,RA,Dec,mrg_url,json_url,class,ATOID\n")
         return
-
-    # 2. Get comparison CSV filename
-    comp_file = get_comparison_csv_filename(ra)
-    if not comp_file:
-        print(f"[{cell_name}] No comparison file found covering RA {ra}.")
-        return
-        
-    comp_path = os.path.join(DATA_DIR, comp_file)
-    comp_url = f"{DR1_BASE_URL}{comp_file}"
-    print(f"[{cell_name}] Ensuring comparison catalog {comp_file} is downloaded...")
-    download_file(comp_url, comp_path)
     
+    print(f"[{cell_name}] {len(manifest_stars)} manifest stars ...")
+
     # 3. Read variable stars from comparison CSV
     print(f"[{cell_name}] Loading variable stars in coordinate cell range...")
     var_stars = {}
@@ -226,7 +239,7 @@ def main():
     for m_star in manifest_stars:
         m_id = m_star['object_id']
         for v_atoid, v_data in var_stars.items():
-            if fuzzy_match(m_id, v_data['ra'], v_data['dec']):
+            if fuzzy_match(m_id, v_data['ra'], v_data['dec'], args.match):
                 sub_chunk = get_sub_chunk_name(v_data['ra'], v_data['dec'])
                 mrg_url, json_url = get_sub_chunk_urls(ra, dec, sub_chunk)
                 
@@ -245,24 +258,25 @@ def main():
                 
     print(f"[{cell_name}] Matched {len(matched_records)} stars.")
     
-    # 5. Download and cache sub-chunk files for matched stars
-    sub_chunks = set(r['sub_chunk'] for r in matched_records)
-    for chunk in sub_chunks:
-        mrg_url, json_url = get_sub_chunk_urls(ra, dec, chunk)
-        download_file(mrg_url, os.path.join(DATA_DIR, f"{chunk}.mrg.zst"))
-        download_file(json_url, os.path.join(DATA_DIR, f"{chunk}.json.tgz"))
-        
-    # 6. Extract comparison light curves to cell file
-    target_atoids = set(r['ATOID'] for r in matched_records)
-    cell_lc_path = os.path.join(DATA_DIR, f"atlas_var_light_curves_{cell_name}.csv")
-    with open(comp_path, 'r') as f_in, open(cell_lc_path, 'w', newline='') as f_out:
-        reader = csv.reader(f_in)
-        writer = csv.writer(f_out)
-        header = next(reader)
-        writer.writerow(header)
-        for row in reader:
-            if row[0] in target_atoids:
-                writer.writerow(row)
+#    Don't download large data files. Just build the manifest file!
+#    # 5. Download and cache sub-chunk files for matched stars
+#    sub_chunks = set(r['sub_chunk'] for r in matched_records)
+#    for chunk in sub_chunks:
+#        mrg_url, json_url = get_sub_chunk_urls(ra, dec, chunk)
+#        download_file(mrg_url, os.path.join(DATA_DIR, f"{chunk}.mrg.zst"))
+#        download_file(json_url, os.path.join(DATA_DIR, f"{chunk}.json.tgz"))
+#        
+#    # 6. Extract comparison light curves to cell file
+#    target_atoids = set(r['ATOID'] for r in matched_records)
+#    cell_lc_path = os.path.join(DATA_DIR, f"atlas_var_light_curves_{cell_name}.csv")
+#    with open(comp_path, 'r') as f_in, open(cell_lc_path, 'w', newline='') as f_out:
+#        reader = csv.reader(f_in)
+#        writer = csv.writer(f_out)
+#        header = next(reader)
+#        writer.writerow(header)
+#        for row in reader:
+#            if row[0] in target_atoids:
+#                writer.writerow(row)
                 
     # 7. Write cell manifest
     cell_manifest_path = os.path.join(DATA_DIR, f"manifest_{cell_name}.csv")
@@ -275,6 +289,13 @@ def main():
                 r['mrg_url'], r['json_url'], r['class'], r['ATOID']
             ])
             
+    # 8. Clean up to iminimize disk space usage
+    if not args.cache:
+        #f = Path(comp_path)
+        #f.unlink(missing_ok=True)
+        f = Path(gid3_path)
+        f.unlink(missing_ok=True)
+
     print(f"[{cell_name}] Processing complete.")
 
 if __name__ == "__main__":
